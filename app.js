@@ -302,14 +302,19 @@ async function photoFlow(nodeId){
     const key=encodeURIComponent(db.settings.geminiKey);
     const tryModels=[db.settings.geminiModel,'gemini-flash-latest','gemini-2.5-flash','gemini-2.0-flash','gemini-1.5-flash'].filter(Boolean);
     let r=null,lastMsg='';
-    for(const m of tryModels){
-      r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${key}`,{method:'POST',headers:{'Content-Type':'application/json'},body});
-      if(r.ok){db.settings.geminiModel=m;save();break}
-      let msg='';try{msg=(await r.json()).error?.message||''}catch(e){}
-      lastMsg=msg;
-      if(r.status!==404)break;
+    const sleep=ms=>new Promise(x=>setTimeout(x,ms));
+    outer:for(let round=0;round<3;round++){
+      for(const m of tryModels){
+        try{r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${key}`,{method:'POST',headers:{'Content-Type':'application/json'},body})}catch(e){lastMsg='Nessuna connessione';continue}
+        if(r.ok){db.settings.geminiModel=m;save();break outer}
+        let msg='';try{msg=(await r.json()).error?.message||''}catch(e){}
+        lastMsg=msg;
+        if(![404,429,500,503].includes(r.status))break outer;
+      }
+      if(round<2){$('#sheet .in').innerHTML='<h3>Google è occupato…</h3><div class="empty">Riprovo tra qualche secondo ('+(round+1)+'/3).</div>';await sleep(3000*(round+1))}
     }
-    if(!r.ok)throw new Error((r.status===400&&/API key/i.test(lastMsg)||r.status===403?'Chiave non valida o non abilitata. ':r.status===429?'Limite gratuito raggiunto, riprova tra poco. ':'Errore '+r.status+'. ')+lastMsg.slice(0,200));
+    if(!r)throw new Error(lastMsg||'Errore di rete');
+    if(!r.ok)throw new Error((r.status===400&&/API key/i.test(lastMsg)||r.status===403?'Chiave non valida o non abilitata. ':r.status===429?'Limite gratuito raggiunto, riprova tra poco. ':r.status===503?'I server di Google sono sovraccarichi, riprova tra qualche minuto. ':'Errore '+r.status+'. ')+lastMsg.slice(0,200));
     const j=await r.json();
     let arr=JSON.parse(j.candidates[0].content.parts[0].text);if(!Array.isArray(arr))arr=[arr];
     arr=arr.filter(x=>x&&x.title).map(x=>({title:String(x.title),cat:CATS[x.cat]?x.cat:'altro',autore:x.autore||'',piattaforma:x.piattaforma||''}));
