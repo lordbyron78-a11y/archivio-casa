@@ -1,0 +1,341 @@
+'use strict';
+/* ===== Dati ===== */
+const CATS = {
+  libro:{n:'Libro',i:'📚',f:['autore','isbn']},
+  fumetto:{n:'Fumetto / manga',i:'🦸',f:['autore','numero']},
+  film:{n:'Film',i:'🎬',f:['formato','anno']},
+  musica:{n:'Musica',i:'💿',f:['artista','formato']},
+  videogioco:{n:'Videogioco',i:'🎮',f:['piattaforma','anno']},
+  gioco_tavolo:{n:'Gioco da tavolo / puzzle',i:'🎲',f:['giocatori']},
+  utensile:{n:'Attrezzo / utensile',i:'🔧',f:['marca']},
+  elettronica:{n:'Elettronica / cavi',i:'🔌',f:['marca','modello']},
+  cucina:{n:'Cucina / stoviglie',i:'🍽️',f:[]},
+  vestiti:{n:'Vestiti / scarpe',i:'👕',f:['taglia','stagione']},
+  tessile:{n:'Biancheria / tessili',i:'🛏️',f:[]},
+  giocattolo:{n:'Giocattolo',i:'🧸',f:['eta']},
+  decorazione:{n:'Decorazioni / addobbi',i:'🎄',f:['occasione']},
+  documento:{n:'Documento / garanzia',i:'📄',f:['scadenza']},
+  foto:{n:'Foto / ricordi',i:'🖼️',f:['anno']},
+  hobby:{n:'Hobby / sport',i:'⚽',f:[]},
+  medicina:{n:'Medicinali / kit',i:'💊',f:['scadenza']},
+  ricambi:{n:'Ricambi / viti',i:'🔩',f:[]},
+  altro:{n:'Altro',i:'📦',f:[]}
+};
+const FIELD_LABEL={autore:'Autore',isbn:'ISBN',numero:'Numero',formato:'Formato',anno:'Anno',artista:'Artista',piattaforma:'Piattaforma',giocatori:'Giocatori',marca:'Marca',modello:'Modello',taglia:'Taglia',stagione:'Stagione',eta:'Età',occasione:'Occasione',scadenza:'Scadenza (AAAA-MM-GG)'};
+const NODE_TYPES={luogo:{n:'Luogo',i:'🏠'},contenitore:{n:'Contenitore',i:'🧰'}};
+const DAY=864e5;
+let db={nodes:[],items:[],settings:{theme:'auto',geminiKey:''},v:1};
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const $=s=>document.querySelector(s);
+const node=id=>db.nodes.find(n=>n.id===id);
+const kids=id=>db.nodes.filter(n=>(n.parent||null)===(id||null)).sort((a,b)=>a.name.localeCompare(b.name,'it'));
+const itemsOf=id=>db.items.filter(i=>i.node===id);
+function path(id){const p=[];let n=node(id);while(n){p.unshift(n);n=node(n.parent)}return p}
+function pathStr(id){return path(id).map(n=>n.name).join(' › ')}
+function descendants(id){let out=[];for(const k of kids(id)){out.push(k.id,...descendants(k.id))}return out}
+function countAll(id){const ids=[id,...descendants(id)];return db.items.filter(i=>ids.includes(i.node)).length}
+
+/* ===== Persistenza (IndexedDB) ===== */
+const IDB={
+  open(){return new Promise((res,rej)=>{const r=indexedDB.open('archivio',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})},
+  async get(k){const d=await this.open();return new Promise(res=>{const q=d.transaction('kv').objectStore('kv').get(k);q.onsuccess=()=>res(q.result);q.onerror=()=>res(null)})},
+  async set(k,v){const d=await this.open();return new Promise((res,rej)=>{const t=d.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=res;t.onerror=()=>rej(t.error)})}
+};
+let saveT;
+function save(){db.updated=Date.now();clearTimeout(saveT);saveT=setTimeout(()=>IDB.set('db',db).catch(()=>toast('Salvataggio non riuscito')),150)}
+async function load(){const d=await IDB.get('db');if(d){db=Object.assign(db,d);db.settings=Object.assign({theme:'auto',geminiKey:''},d.settings)}}
+
+/* ===== UI base ===== */
+function toast(m){const t=$('#toast');t.textContent=m;t.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>t.hidden=true,2600)}
+function openSheet(html,onClose){const s=$('#sheet');s.innerHTML='<div class="in">'+html+'</div>';s.hidden=false;s._close=onClose;s.onclick=e=>{if(e.target===s)closeSheet()}}
+function closeSheet(){const s=$('#sheet');s.hidden=true;s.innerHTML='';if(s._close){const f=s._close;s._close=null;f()}}
+function applyTheme(){const t=db.settings.theme;if(t==='auto')document.documentElement.removeAttribute('data-theme');else document.documentElement.setAttribute('data-theme',t)}
+function ask(title,fields,okLabel='Salva'){ // form modale -> Promise(values|null)
+  return new Promise(res=>{
+    const h=fields.map(f=>{
+      if(f.type==='select')return`<label>${esc(f.label)}</label><select name="${f.name}">${f.options.map(o=>`<option value="${esc(o[0])}" ${o[0]==f.value?'selected':''}>${esc(o[1])}</option>`).join('')}</select>`;
+      return`<label>${esc(f.label)}</label><input name="${f.name}" value="${esc(f.value||'')}" ${f.ph?`placeholder="${esc(f.ph)}"`:''} ${f.type?`type="${f.type}"`:''}>`}).join('');
+    openSheet(`<h3>${esc(title)}</h3>${h}<div class="btns"><button class="btn" id="fx">Annulla</button><button class="btn pri" id="fo">${esc(okLabel)}</button></div>`,()=>res(null));
+    const s=$('#sheet');s.querySelector('input,select')?.focus();
+    s.querySelector('#fx').onclick=()=>closeSheet();
+    s.querySelector('#fo').onclick=()=>{const v={};s.querySelectorAll('[name]').forEach(e=>v[e.name]=e.value.trim());s._close=null;closeSheet();res(v)};
+  });
+}
+function nodeOptions(excl){const ex=excl?[excl,...descendants(excl)]:[];const out=[['','— nessuno (livello principale) —']];const walk=(p,d)=>{for(const k of kids(p)){if(ex.includes(k.id))continue;out.push([k.id,'  '.repeat(d)+NODE_TYPES[k.type].i+' '+k.name]);walk(k.id,d+1)}};walk(null,0);return out}
+
+/* ===== Suggerimenti proattivi ===== */
+function suggestions(){
+  const S=[];const now=Date.now();
+  if(!db.nodes.length)return[{ico:'🏠',t:'Crea il primo luogo',d:'Ad esempio «Casa» o «Cantina», poi aggiungi scatole e librerie.',act:'newplace'}];
+  if(!db.nodes.some(n=>n.type==='contenitore'))S.push({ico:'🧰',t:'Aggiungi il primo contenitore',d:'Una scatola, una libreria, un armadio: entra in un luogo e premi «+ Contenitore».',act:'go',id:db.nodes[0].id});
+  for(const n of db.nodes.filter(n=>n.type==='contenitore')){
+    const c=countAll(n.id);const where=pathStr(n.id);
+    if(!n.parent)S.push({ico:'📍',t:`«${n.name}» non ha un luogo`,d:'Spostala in Casa, Cantina o dove si trova.',act:'move',id:n.id});
+    if(c===0)S.push({ico:'📷',t:`«${n.name}» è vuoto`,d:'Scansiona i codici o fotografa il contenuto per riempirlo.',act:'go',id:n.id});
+    else{
+      if(!n.photo)S.push({ico:'🖼️',t:`Foto d'insieme per «${n.name}»`,d:'Aiuta a riconoscerla a colpo d\'occhio.',act:'go',id:n.id});
+      if(!n.printed)S.push({ico:'🏷️',t:`Stampa l'etichetta di «${n.name}»`,d:`${c} oggetti dentro. QR o elenco, scegli tu.`,act:'label',id:n.id});
+      const last=n.checked||n.created||0;
+      if(now-last>180*DAY)S.push({ico:'🔁',t:`Ricontrolla «${n.name}»`,d:`Ultimo controllo ${last?Math.round((now-last)/DAY)+' giorni fa':'mai'}. Il contenuto è ancora quello?`,act:'go',id:n.id});
+    }
+  }
+  const seen={};
+  for(const i of db.items){
+    const k=(i.fields?.isbn||i.barcode||'').trim()||('t:'+i.title.toLowerCase());
+    (seen[k]=seen[k]||[]).push(i);
+  }
+  for(const k in seen)if(seen[k].length>1&&!k.startsWith('t:')||(seen[k].length>1&&k.startsWith('t:')))S.push({ico:'👯',t:`Possibile doppione: «${seen[k][0].title}»`,d:seen[k].map(i=>pathStr(i.node)||'senza posizione').join(' · '),act:'search',q:seen[k][0].title});
+  for(const i of db.items){
+    const sc=i.fields?.scadenza;if(!sc)continue;const d=new Date(sc);if(isNaN(d))continue;const diff=(d-now)/DAY;
+    if(diff<30)S.push({ico:'⏰',t:`«${i.title}» ${diff<0?'è scaduto':'scade presto'} (${sc})`,d:pathStr(i.node),act:'go',id:i.node});
+  }
+  const unk=db.items.filter(i=>!i.node).length;
+  if(unk)S.push({ico:'❓',t:`${unk} oggetti senza contenitore`,d:'Assegnali a una scatola per ritrovarli.',act:'search',q:''});
+  return S.slice(0,8);
+}
+function runSuggestion(s){
+  if(s.act==='newplace')return addNode(null,'luogo');
+  if(s.act==='go')return location.hash='n='+s.id;
+  if(s.act==='move')return moveNode(s.id);
+  if(s.act==='label')return labelSheet(s.id);
+  if(s.act==='search'){state.q=s.q;return render()}
+}
+
+/* ===== Viste ===== */
+const state={q:''};
+function route(){const h=location.hash.slice(1);if(h.startsWith('n='))return{n:h.slice(2)};return{n:null}}
+function render(){
+  const {n}=route();const cur=n&&node(n);const v=$('#view');
+  $('#back').hidden=!cur;
+  $('#title').textContent=cur?cur.name:'Archivio Casa';
+  document.title=cur?cur.name+' · Archivio Casa':'Archivio Casa';
+  if(n&&!cur){location.hash='';return}
+  v.innerHTML=cur?nodeView(cur):homeView();
+  bind(v,cur);
+}
+function homeView(){
+  let h=`<input id="search" type="search" placeholder="🔍 Cerca un oggetto o una scatola…" value="${esc(state.q)}">`;
+  if(state.q)return h+searchResults(state.q);
+  const S=suggestions();
+  h+=`<div class="btns"><button class="btn pri" data-a="scan">📷 Scansiona</button><button class="btn" data-a="photo">🤖 Foto → oggetti</button></div>`;
+  if(S.length){h+='<h2>Cosa fare ora</h2>'+S.map((s,i)=>`<div class="card sugg row" data-s="${i}"><div class="ico">${s.ico}</div><div class="tx"><b>${esc(s.t)}</b><small>${esc(s.d)}</small></div></div>`).join('')}
+  const top=kids(null);
+  h+='<h2>Luoghi e contenitori</h2>';
+  h+=top.length?top.map(nodeRow).join(''):'<div class="empty">Ancora nulla. Parti dal primo luogo.</div>';
+  h+=`<div class="btns"><button class="btn" data-a="newplace">+ Luogo</button><button class="btn" data-a="newcont">+ Contenitore</button></div>`;
+  h+=`<div class="mut" style="text-align:center;margin-top:18px">${db.nodes.length} luoghi/contenitori · ${db.items.length} oggetti</div>`;
+  home.S=S;return h;
+}
+const home={S:[]};
+function nodeRow(n){
+  const c=countAll(n.id),k=kids(n.id).length;
+  return`<div class="card row" data-go="${n.id}"><div class="ico">${NODE_TYPES[n.type].i}</div><div class="tx"><b>${esc(n.name)}</b><small>${k?k+' sotto-elementi · ':''}${c} oggetti${n.parent?' · '+esc(pathStr(n.parent)):''}</small></div><span>›</span></div>`;
+}
+function itemRow(i,showPath){
+  const c=CATS[i.cat]||CATS.altro;
+  return`<div class="card row" data-item="${i.id}">${i.cover?`<img class="cv" src="${esc(i.cover)}" alt="">`:`<div class="ico">${c.i}</div>`}<div class="tx"><b>${esc(i.title)}${i.qty>1?' ×'+i.qty:''}</b><small>${esc(c.n)}${i.fields?.autore?' · '+esc(i.fields.autore):''}${showPath?' · 📍 '+esc(pathStr(i.node)||'senza posizione'):''}</small></div></div>`;
+}
+function searchResults(q){
+  const t=q.toLowerCase();
+  const ns=db.nodes.filter(n=>n.name.toLowerCase().includes(t));
+  const is=db.items.filter(i=>(i.title+' '+Object.values(i.fields||{}).join(' ')+' '+(CATS[i.cat]?.n||'')).toLowerCase().includes(t));
+  let h='';
+  if(ns.length)h+='<h2>Luoghi e contenitori</h2>'+ns.map(nodeRow).join('');
+  if(is.length)h+='<h2>Oggetti</h2>'+is.map(i=>itemRow(i,true)).join('');
+  return h||'<div class="empty">Nessun risultato.</div>';
+}
+function nodeView(n){
+  const crumbs=['<a data-go="">Archivio</a>',...path(n.id).slice(0,-1).map(p=>`<a data-go="${p.id}">${esc(p.name)}</a>`)].join(' › ');
+  const ks=kids(n.id),its=itemsOf(n.id);
+  const last=n.checked?Math.round((Date.now()-n.checked)/DAY):null;
+  let h=`<div class="crumbs">${crumbs}</div>`;
+  if(n.photo)h+=`<img class="photo" src="${n.photo}" alt="">`;
+  if(n.note)h+=`<div class="card">${esc(n.note)}</div>`;
+  h+=`<div class="mut" style="margin:0 4px 8px">${NODE_TYPES[n.type].n} · ${countAll(n.id)} oggetti in totale${last!==null?` · controllata ${last===0?'oggi':last+' giorni fa'}`:''}</div>`;
+  if(n.type==='contenitore'||true)h+=`<div class="btns"><button class="btn pri" data-a="scan">📷 Scansiona</button><button class="btn" data-a="photo">🤖 Foto → oggetti</button><button class="btn" data-a="additem">+ Oggetto</button></div>`;
+  if(ks.length)h+='<h2>Contiene</h2>'+ks.map(nodeRow).join('');
+  h+=`<div class="btns"><button class="btn" data-a="newcont">+ Contenitore qui</button>${n.type==='luogo'?'<button class="btn" data-a="newplace">+ Sotto-luogo</button>':''}</div>`;
+  h+='<h2>Oggetti</h2>'+(its.length?its.map(i=>itemRow(i)).join(''):'<div class="empty">Vuoto. Scansiona o fotografa per riempirlo.</div>');
+  h+=`<h2>Gestione</h2><div class="btns"><button class="btn" data-a="label">🏷️ Etichetta</button><button class="btn" data-a="checked">✅ Contenuto controllato</button><button class="btn" data-a="nphoto">🖼️ Foto d'insieme</button><button class="btn" data-a="move">↪ Sposta</button><button class="btn" data-a="rename">✏️ Modifica</button><button class="btn danger" data-a="delnode">🗑 Elimina</button></div>`;
+  return h;
+}
+function bind(v,cur){
+  const s=$('#search');if(s)s.oninput=e=>{state.q=e.target.value;const pos=e.target.selectionStart;render();const s2=$('#search');s2.focus();s2.setSelectionRange(pos,pos)};
+  v.querySelectorAll('[data-go]').forEach(e=>e.onclick=()=>{state.q='';location.hash=e.dataset.go?'n='+e.dataset.go:''});
+  v.querySelectorAll('[data-item]').forEach(e=>e.onclick=()=>itemSheet(e.dataset.item));
+  v.querySelectorAll('[data-s]').forEach(e=>e.onclick=()=>runSuggestion(home.S[+e.dataset.s]));
+  v.querySelectorAll('[data-a]').forEach(e=>e.onclick=()=>action(e.dataset.a,cur));
+}
+function action(a,cur){
+  const id=cur?.id||null;
+  ({
+    scan:()=>scanner(id),
+    photo:()=>photoFlow(id),
+    additem:()=>editItem({node:id}),
+    newplace:()=>addNode(id,'luogo'),
+    newcont:()=>addNode(id,'contenitore'),
+    label:()=>labelSheet(id),
+    checked:()=>{cur.checked=Date.now();save();toast('Contenuto segnato come controllato');render()},
+    nphoto:()=>nodePhoto(cur),
+    move:()=>moveNode(id),
+    rename:()=>renameNode(cur),
+    delnode:()=>delNode(cur)
+  })[a]?.();
+}
+
+/* ===== Luoghi / contenitori ===== */
+async function addNode(parent,type){
+  if(type==='contenitore'&&!parent&&!db.nodes.length)toast('Meglio creare prima un luogo (es. Casa)');
+  const v=await ask(type==='luogo'?'Nuovo luogo':'Nuovo contenitore',[
+    {name:'name',label:'Nome',ph:type==='luogo'?'es. Cantina':'es. Scatola 1 – Videogiochi'},
+    {name:'parent',label:'Si trova in',type:'select',options:nodeOptions(),value:parent||''}]);
+  if(!v||!v.name)return;
+  const n={id:uid(),name:v.name,type,parent:v.parent||null,created:Date.now(),checked:null,printed:false,note:''};
+  db.nodes.push(n);save();location.hash='n='+n.id;toast('Creato');
+}
+async function renameNode(n){
+  const v=await ask('Modifica',[{name:'name',label:'Nome',value:n.name},{name:'note',label:'Note',value:n.note}]);
+  if(!v||!v.name)return;n.name=v.name;n.note=v.note;save();render();
+}
+async function moveNode(id){
+  const n=node(id);const v=await ask('Sposta «'+n.name+'»',[{name:'parent',label:'Nuova posizione',type:'select',options:nodeOptions(id),value:n.parent||''}],'Sposta');
+  if(!v)return;n.parent=v.parent||null;n.checked=Date.now();save();toast('Spostata in: '+(pathStr(n.parent)||'livello principale'));render();
+}
+function delNode(n){
+  const c=countAll(n.id);
+  openSheet(`<h3>Eliminare «${esc(n.name)}»?</h3><p>${c?`Contiene ${c} oggetti e ${descendants(n.id).length} sotto-elementi: verranno eliminati.`:'È vuoto.'}</p><div class="btns"><button class="btn" id="x">Annulla</button><button class="btn danger" id="y">Elimina</button></div>`);
+  $('#x').onclick=closeSheet;
+  $('#y').onclick=()=>{const ids=[n.id,...descendants(n.id)];db.items=db.items.filter(i=>!ids.includes(i.node));db.nodes=db.nodes.filter(x=>!ids.includes(x.id));save();closeSheet();location.hash=n.parent?'n='+n.parent:'';render()};
+}
+async function nodePhoto(n){
+  const f=await pickImage();if(!f)return;n.photo=await resizeImage(f,480,.75).then(r=>r.dataUrl);save();render();
+}
+
+/* ===== Oggetti ===== */
+function itemSheet(id){
+  const i=db.items.find(x=>x.id===id);const c=CATS[i.cat]||CATS.altro;
+  const f=Object.entries(i.fields||{}).filter(([,v])=>v).map(([k,v])=>`<div><span class="mut">${esc(FIELD_LABEL[k]||k)}:</span> ${esc(v)}</div>`).join('');
+  openSheet(`<h3>${c.i} ${esc(i.title)}</h3>${i.cover?`<img class="cv" style="width:90px;border-radius:6px" src="${esc(i.cover)}" alt="">`:''}<div class="mut">${esc(c.n)} · ×${i.qty||1}</div>${f}<div style="margin-top:6px">📍 ${esc(pathStr(i.node)||'senza posizione')}</div><div class="btns"><button class="btn" id="e">✏️ Modifica</button><button class="btn" id="m">↪ Sposta</button><button class="btn danger" id="d">🗑 Elimina</button></div>`);
+  $('#e').onclick=()=>{closeSheet();editItem(i)};
+  $('#m').onclick=async()=>{closeSheet();const v=await ask('Sposta «'+i.title+'»',[{name:'node',label:'Contenitore',type:'select',options:nodeOptions().map((o,k)=>k?o:['','— nessuno —']),value:i.node||''}],'Sposta');if(v){i.node=v.node||null;save();render();toast('Spostato')}};
+  $('#d').onclick=()=>{db.items=db.items.filter(x=>x!==i);save();closeSheet();render()};
+}
+async function editItem(i){
+  const isNew=!i.id;const cat=i.cat||'altro';
+  const draw=c=>{
+    const flds=(CATS[c]||CATS.altro).f.map(k=>`<label>${FIELD_LABEL[k]}</label><input name="f_${k}" value="${esc(i.fields?.[k]||'')}">`).join('');
+    $('#sheet .in').innerHTML=`<h3>${isNew?'Nuovo oggetto':'Modifica'}</h3><label>Titolo / nome</label><input name="title" value="${esc(i.title||'')}"><label>Categoria</label><select name="cat">${Object.entries(CATS).map(([k,v])=>`<option value="${k}" ${k==c?'selected':''}>${v.i} ${v.n}</option>`).join('')}</select>${flds}<label>Quantità</label><input name="qty" type="number" min="1" value="${i.qty||1}"><label>Contenitore</label><select name="node">${nodeOptions().map(o=>`<option value="${esc(o[0])}" ${o[0]==(i.node||'')?'selected':''}>${esc(o[1])}</option>`).join('')}</select><div class="btns"><button class="btn" id="x">Annulla</button><button class="btn pri" id="ok">Salva</button></div>`;
+    $('#sheet select[name=cat]').onchange=e=>{snap();draw(e.target.value)};
+    $('#x').onclick=closeSheet;$('#ok').onclick=()=>{snap();if(!i.title){toast('Serve un titolo');return}
+      if(isNew){i.id=uid();i.added=Date.now();db.items.push(i)}i.verified=Date.now();save();closeSheet();render();toast('Salvato')};
+  };
+  const snap=()=>{const g=n=>$('#sheet [name='+n+']');i.title=g('title').value.trim();i.cat=g('cat').value;i.qty=Math.max(1,+g('qty').value||1);i.node=g('node').value||null;i.fields=i.fields||{};
+    document.querySelectorAll('#sheet [name^=f_]').forEach(e=>i.fields[e.name.slice(2)]=e.value.trim())};
+  openSheet('');draw(cat);
+}
+
+/* ===== Fotocamera / scanner ===== */
+let stream=null;
+function stopCam(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}}
+function scanner(nodeId){
+  if(!('BarcodeDetector' in window)){toast('Scansione codici non supportata da questo browser: usa Chrome su Android');return}
+  let on=true,busy=false,last='',lastAt=0,added=0;
+  openSheet(`<h3>Scansiona</h3><div class="mut">Inquadra un codice a barre (ISBN/EAN) o il QR di una scatola.${nodeId?`<br>Aggiungo a: <b>${esc(pathStr(nodeId))}</b>`:'<br>Scansiona il QR di una scatola per entrarci.'}</div><video id="vid" playsinline muted></video><div id="sres" class="mut" style="margin:8px 0">In attesa del codice…</div><div class="btns"><button class="btn pri" id="end">Fine (${0} aggiunti)</button></div>`,()=>{on=false;stopCam();if(added)render()});
+  $('#end').onclick=closeSheet;
+  navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false}).then(async s=>{
+    stream=s;const v=$('#vid');v.srcObject=s;await v.play();
+    const det=new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e','qr_code','code_128']});
+    const tick=async()=>{
+      if(!on)return;
+      if(!busy){try{const r=await det.detect(v);if(r[0]){const val=r[0].rawValue;if(val&&(val!==last||Date.now()-lastAt>4000)){last=val;lastAt=Date.now();busy=true;await onCode(val);busy=false}}}catch(e){}}
+      setTimeout(tick,300);
+    };tick();
+  }).catch(()=>{$('#sres').textContent='Fotocamera non disponibile: controlla i permessi del sito.'});
+  async function onCode(val){
+    const m=val.match(/#n=([a-z0-9]+)/);
+    if(m&&node(m[1])){closeSheet();location.hash='n='+m[1];toast('Aperto: '+node(m[1]).name);return}
+    const res=$('#sres');
+    const dup=db.items.find(i=>i.barcode===val||i.fields?.isbn===val);
+    res.textContent='Cerco '+val+'…';
+    const info=await lookup(val);
+    if(!info){res.innerHTML=`Codice ${esc(val)}: non trovato online.`;navigator.vibrate?.(60);
+      closeSheet();return editItem({node:nodeId,barcode:val,fields:{}})}
+    const it={id:uid(),node:nodeId,barcode:val,added:Date.now(),verified:Date.now(),qty:1,...info};
+    db.items.push(it);save();added++;navigator.vibrate?.(80);
+    $('#end').textContent=`Fine (${added} aggiunti)`;
+    res.innerHTML=`✅ <b>${esc(it.title)}</b>${dup?' <span class="pill">già presente</span>':''}`;
+  }
+}
+async function lookup(code){
+  const fetchJ=async u=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),7000);try{const r=await fetch(u,{signal:c.signal});return r.ok?await r.json():null}catch(e){return null}finally{clearTimeout(t)}};
+  if(/^97[89]\d{10}$/.test(code)){
+    const d=await fetchJ(`https://www.googleapis.com/books/v1/volumes?q=isbn:${code}`);
+    const v=d?.items?.[0]?.volumeInfo;
+    if(v)return{title:v.title+(v.subtitle?': '+v.subtitle:''),cat:'libro',fields:{autore:(v.authors||[]).join(', '),isbn:code,anno:(v.publishedDate||'').slice(0,4)},cover:(v.imageLinks?.thumbnail||'').replace('http:','https:')};
+    const o=await fetchJ(`https://openlibrary.org/api/books?bibkeys=ISBN:${code}&format=json&jscmd=data`);
+    const b=o?.['ISBN:'+code];
+    if(b)return{title:b.title,cat:'libro',fields:{autore:(b.authors||[]).map(a=>a.name).join(', '),isbn:code},cover:b.cover?.medium||''};
+  }
+  const u=await fetchJ(`https://api.upcitemdb.com/prod/trial/lookup?upc=${code}`);
+  const p=u?.items?.[0];
+  if(p){const t=(p.title||'').toLowerCase();const cat=/blu-?ray|dvd|film/.test(t)?'film':/ps[2-5]|xbox|nintendo|switch|playstation/.test(t)?'videogioco':/cd|vinyl|lp\b/.test(t)?'musica':'altro';
+    return{title:p.title,cat,fields:{marca:p.brand||''},cover:(p.images?.[0]||'').replace('http:','https:')}}
+  return null;
+}
+
+/* ===== Foto -> oggetti (IA) ===== */
+function pickImage(){return new Promise(res=>{const i=document.createElement('input');i.type='file';i.accept='image/*';i.setAttribute('capture','environment');i.onchange=()=>res(i.files[0]||null);i.oncancel=()=>res(null);i.click()})}
+function resizeImage(file,max,q){return new Promise((res,rej)=>{const img=new Image();const u=URL.createObjectURL(file);img.onload=()=>{const k=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(u);const d=c.toDataURL('image/jpeg',q);res({dataUrl:d,b64:d.split(',')[1]})};img.onerror=rej;img.src=u})}
+async function photoFlow(nodeId){
+  if(!db.settings.geminiKey){
+    openSheet(`<h3>Serve una chiave gratuita</h3><p>Il riconoscimento da foto usa Google Gemini, gratis nel piano base. Apri <b>aistudio.google.com/apikey</b>, accedi con un account Google, crea la chiave e incollala in Impostazioni.</p><div class="btns"><button class="btn pri" id="s">Vai alle Impostazioni</button></div>`);
+    $('#s').onclick=()=>{closeSheet();settings()};return;
+  }
+  const f=await pickImage();if(!f)return;
+  openSheet('<h3>Analizzo la foto…</h3><div class="empty">Un attimo.</div>');
+  try{
+    const {b64}=await resizeImage(f,1400,.8);
+    const cats=Object.entries(CATS).map(([k,v])=>k+'='+v.n).join('; ');
+    const prompt=`Sei un assistente che cataloga oggetti domestici. Nella foto possono esserci uno o più oggetti (es. una mensola di libri, una scatola di videogiochi). Elenca ogni oggetto distinguibile, leggendo titoli e testi sul dorso o sulla copertina. Rispondi SOLO con un array JSON di oggetti con campi: "title" (titolo/nome), "cat" (una chiave tra: ${Object.keys(CATS).join(', ')}), "autore" (se noto, altrimenti ""), "piattaforma" (solo videogiochi, altrimenti ""). Non inventare: se un testo non è leggibile, descrivi l'oggetto in modo generico. Categorie: ${cats}.`;
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(db.settings.geminiKey)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:prompt},{inline_data:{mime_type:'image/jpeg',data:b64}}]}],generationConfig:{responseMimeType:'application/json',temperature:.2}})});
+    if(!r.ok)throw new Error(r.status===400||r.status===403?'Chiave non valida o non abilitata.':r.status===429?'Limite gratuito raggiunto, riprova tra poco.':'Errore '+r.status);
+    const j=await r.json();
+    let arr=JSON.parse(j.candidates[0].content.parts[0].text);if(!Array.isArray(arr))arr=[arr];
+    arr=arr.filter(x=>x&&x.title).map(x=>({title:String(x.title),cat:CATS[x.cat]?x.cat:'altro',autore:x.autore||'',piattaforma:x.piattaforma||''}));
+    if(!arr.length)throw new Error('Non ho riconosciuto oggetti. Riprova con più luce o più vicino.');
+    openSheet(`<h3>Ho trovato ${arr.length} oggetti</h3><div class="mut">Togli la spunta a quelli sbagliati.</div>${arr.map((x,k)=>`<label class="chk"><input type="checkbox" data-k="${k}" checked><span>${CATS[x.cat].i} <b>${esc(x.title)}</b>${x.autore?' – '+esc(x.autore):''}</span></label>`).join('')}<div class="btns"><button class="btn" id="x">Annulla</button><button class="btn pri" id="ok">Aggiungi${nodeId?'':' (senza contenitore)'}</button></div>`);
+    $('#x').onclick=closeSheet;
+    $('#ok').onclick=()=>{let n=0;document.querySelectorAll('#sheet [data-k]:checked').forEach(c=>{const x=arr[+c.dataset.k];const fields={};if(x.autore)fields.autore=x.autore;if(x.piattaforma)fields.piattaforma=x.piattaforma;db.items.push({id:uid(),node:nodeId,title:x.title,cat:x.cat,qty:1,fields,added:Date.now(),verified:Date.now()});n++});save();closeSheet();render();toast(n+' oggetti aggiunti')};
+  }catch(e){openSheet(`<h3>Non è andata</h3><p>${esc(e.message||e)}</p><div class="btns"><button class="btn pri" id="x">Chiudi</button></div>`);$('#x').onclick=closeSheet}
+}
+
+/* ===== Etichette ===== */
+function qrSvg(text){const q=qrcode(0,'M');q.addData(text);q.make();return q.createSvgTag({scalable:true,margin:0})}
+function nodeUrl(id){return location.origin+location.pathname+'#n='+id}
+function labelSheet(id){
+  const n=node(id);
+  openSheet(`<h3>Etichetta «${esc(n.name)}»</h3><p class="mut">Scegli il tipo di etichetta.</p><div class="btns"><button class="btn pri" id="a">QR piccolo</button><button class="btn pri" id="b">QR + elenco contenuto</button></div><div id="pv"></div><div class="mut">Si apre la stampa di Android: puoi stampare o salvare in PDF.</div>`);
+  const go=full=>{
+    const its=itemsOf(id);
+    $('#printArea').innerHTML=`<div class="lab ${full?'':'small'}">${qrSvg(nodeUrl(id))}<div><h4>${esc(n.name)}</h4><div style="font-size:9pt">${esc(pathStr(n.parent)||'')}</div>${full?`<ol>${its.map(i=>`<li>${esc(i.title)}</li>`).join('')}</ol>`:''}</div></div>`;
+    n.printed=true;save();setTimeout(()=>window.print(),100);
+  };
+  $('#a').onclick=()=>go(false);$('#b').onclick=()=>go(true);
+}
+
+/* ===== Impostazioni / backup ===== */
+function settings(){
+  const t=db.settings.theme;
+  openSheet(`<h3>Impostazioni</h3><label>Tema</label><select id="th"><option value="auto" ${t=='auto'?'selected':''}>Automatico</option><option value="light" ${t=='light'?'selected':''}>Chiaro</option><option value="dark" ${t=='dark'?'selected':''}>Scuro</option></select><label>Chiave Gemini (riconoscimento da foto, gratuita)</label><input id="gk" type="password" value="${esc(db.settings.geminiKey)}" placeholder="incolla qui la chiave"><h2>Backup</h2><div class="btns"><button class="btn" id="ex">⬇ Esporta</button><button class="btn" id="im">⬆ Importa</button></div><div class="btns"><button class="btn pri" id="ok">Salva</button></div><div class="mut" style="text-align:center">${db.nodes.length} contenitori · ${db.items.length} oggetti</div>`);
+  $('#ok').onclick=()=>{db.settings.theme=$('#th').value;db.settings.geminiKey=$('#gk').value.trim();save();applyTheme();closeSheet();toast('Salvato')};
+  $('#ex').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(db)],{type:'application/json'}));a.download='archivio-casa-'+new Date().toISOString().slice(0,10)+'.json';a.click()};
+  $('#im').onclick=()=>{const i=document.createElement('input');i.type='file';i.accept='.json';i.onchange=async()=>{try{const d=JSON.parse(await i.files[0].text());if(!Array.isArray(d.nodes)||!Array.isArray(d.items))throw 0;db=Object.assign(db,d);db.settings=Object.assign({theme:'auto',geminiKey:''},d.settings);save();applyTheme();closeSheet();render();toast('Importato')}catch(e){toast('File non valido')}};i.click()};
+}
+
+/* ===== Avvio ===== */
+$('#back').onclick=()=>{const c=node(route().n);state.q='';location.hash=c&&c.parent?'n='+c.parent:''};
+$('#settingsBtn').onclick=settings;
+window.addEventListener('hashchange',()=>{closeSheet();render()});
+load().then(()=>{applyTheme();render()});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
