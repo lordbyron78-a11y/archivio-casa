@@ -298,8 +298,18 @@ async function photoFlow(nodeId){
     const {b64}=await resizeImage(f,1400,.8);
     const cats=Object.entries(CATS).map(([k,v])=>k+'='+v.n).join('; ');
     const prompt=`Sei un assistente che cataloga oggetti domestici. Nella foto possono esserci uno o più oggetti (es. una mensola di libri, una scatola di videogiochi). Elenca ogni oggetto distinguibile, leggendo titoli e testi sul dorso o sulla copertina. Rispondi SOLO con un array JSON di oggetti con campi: "title" (titolo/nome), "cat" (una chiave tra: ${Object.keys(CATS).join(', ')}), "autore" (se noto, altrimenti ""), "piattaforma" (solo videogiochi, altrimenti ""). Non inventare: se un testo non è leggibile, descrivi l'oggetto in modo generico. Categorie: ${cats}.`;
-    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(db.settings.geminiKey)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contents:[{parts:[{text:prompt},{inline_data:{mime_type:'image/jpeg',data:b64}}]}],generationConfig:{responseMimeType:'application/json',temperature:.2}})});
-    if(!r.ok)throw new Error(r.status===400||r.status===403?'Chiave non valida o non abilitata.':r.status===429?'Limite gratuito raggiunto, riprova tra poco.':'Errore '+r.status);
+    const body=JSON.stringify({contents:[{parts:[{text:prompt},{inline_data:{mime_type:'image/jpeg',data:b64}}]}],generationConfig:{responseMimeType:'application/json',temperature:.2}});
+    const key=encodeURIComponent(db.settings.geminiKey);
+    const tryModels=[db.settings.geminiModel,'gemini-flash-latest','gemini-2.5-flash','gemini-2.0-flash','gemini-1.5-flash'].filter(Boolean);
+    let r=null,lastMsg='';
+    for(const m of tryModels){
+      r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${key}`,{method:'POST',headers:{'Content-Type':'application/json'},body});
+      if(r.ok){db.settings.geminiModel=m;save();break}
+      let msg='';try{msg=(await r.json()).error?.message||''}catch(e){}
+      lastMsg=msg;
+      if(r.status!==404)break;
+    }
+    if(!r.ok)throw new Error((r.status===400&&/API key/i.test(lastMsg)||r.status===403?'Chiave non valida o non abilitata. ':r.status===429?'Limite gratuito raggiunto, riprova tra poco. ':'Errore '+r.status+'. ')+lastMsg.slice(0,200));
     const j=await r.json();
     let arr=JSON.parse(j.candidates[0].content.parts[0].text);if(!Array.isArray(arr))arr=[arr];
     arr=arr.filter(x=>x&&x.title).map(x=>({title:String(x.title),cat:CATS[x.cat]?x.cat:'altro',autore:x.autore||'',piattaforma:x.piattaforma||''}));
