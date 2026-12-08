@@ -340,41 +340,66 @@ async function lookup(code){
 function pickImage(){return new Promise(res=>{const i=document.createElement('input');i.type='file';i.accept='image/*';i.setAttribute('capture','environment');i.onchange=()=>res(i.files[0]||null);i.oncancel=()=>res(null);i.click()})}
 function resizeImage(file,max,q){return new Promise((res,rej)=>{const img=new Image();const u=URL.createObjectURL(file);img.onload=()=>{const k=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(u);const d=c.toDataURL('image/jpeg',q);res({dataUrl:d,b64:d.split(',')[1]})};img.onerror=rej;img.src=u})}
 let aiCtl=null;
+let AI_TO=18000;
 async function pickModels(key){
-  // chiede a Google i modelli disponibili ora: i nomi cambiano spesso
   let list=[];
   try{
-    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${key}`);
+    const c=new AbortController();const t=setTimeout(()=>c.abort(),5000);
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${key}`,{signal:c.signal});clearTimeout(t);
     if(r.ok){const j=await r.json();
       list=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')&&/\/gemini-[\d.]+-flash(-lite)?$/.test(m.name)).map(m=>m.name.replace('models/',''));
       const ver=n=>parseFloat(n.match(/gemini-([\d.]+)/)[1]);
-      list.sort((a,b)=>ver(b)-ver(a)||(a.includes('lite')?1:0)-(b.includes('lite')?1:0));
+      list.sort((a,b)=>ver(b)-ver(a));
     }
   }catch(e){}
-  const fb=['gemini-flash-latest','gemini-flash-lite-latest'];
-  return [...new Set([db.settings.geminiModel,...list.slice(0,4),...fb].filter(Boolean))];
+  const lites=list.filter(n=>n.endsWith('-lite')),fl=list.filter(n=>!n.endsWith('-lite'));
+  const ord=[];for(let i=0;i<Math.max(lites.length,fl.length)&&i<3;i++){if(lites[i])ord.push(lites[i]);if(fl[i])ord.push(fl[i])}
+  const saved=db.settings.geminiModel;
+  return [...new Set([...(saved&&list.includes(saved)?[saved]:[]),...ord,'gemini-flash-lite-latest','gemini-flash-latest'])];
 }
-async function gemini(parts){
+async function callModel(m,key,parts,ctl){
+  const t0=Date.now();
+  const mk=th=>JSON.stringify({contents:[{parts}],generationConfig:{responseMimeType:'application/json',temperature:.2,maxOutputTokens:2048,...(th?{thinkingConfig:{thinkingBudget:0}}:{})}});
+  const url=`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${key}`;
+  const go=async th=>{
+    const c=new AbortController();const to=setTimeout(()=>c.abort(),AI_TO);const rel=()=>c.abort();ctl.signal.addEventListener('abort',rel);
+    try{return await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:mk(th),signal:c.signal})}
+    catch(e){throw{model:m,status:0,msg:ctl.signal.aborted?'annullato':'nessuna risposta in '+Math.round(AI_TO/1000)+'s'}}
+    finally{clearTimeout(to);ctl.signal.removeEventListener('abort',rel)}
+  };
+  let r=await go(true);
+  if(r.status===400){let msg='';try{msg=(await r.clone().json()).error?.message||''}catch(e){}if(/think/i.test(msg))r=await go(false)}
+  if(!r.ok){let msg='';try{msg=(await r.json()).error?.message||''}catch(e){}throw{model:m,status:r.status,msg}}
+  const j=await r.json();const txt=j.candidates?.[0]?.content?.parts?.map(p=>p.text||'').join('');
+  if(!txt)throw{model:m,status:0,msg:'risposta vuota'};
+  return{text:txt,model:m,ms:Date.now()-t0};
+}
+async function gemini(parts,info){
   const key=encodeURIComponent(db.settings.geminiKey);const t0=Date.now();
   const models=await pickModels(key);
-  const body=JSON.stringify({contents:[{parts}],generationConfig:{responseMimeType:'application/json',temperature:.2}});
-  let status=0,msg='';
-  for(const m of models){
-    if(Date.now()-t0>40000)break;
-    aiCtl=new AbortController();const to=setTimeout(()=>aiCtl.abort(),15000);
+  const ctl=new AbortController();aiCtl=ctl;
+  let errs=[];
+  for(let i=0;i<models.length&&Date.now()-t0<38000;i+=2){
+    const pair=models.slice(i,i+2);
     try{
-      const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${key}`,{method:'POST',headers:{'Content-Type':'application/json'},body,signal:aiCtl.signal});
-      if(r.ok){const j=await r.json();db.settings.geminiModel=m;save();return j.candidates[0].content.parts[0].text}
-      status=r.status;try{msg=(await r.json()).error?.message||''}catch(e){}
-      if(r.status===404&&db.settings.geminiModel===m){db.settings.geminiModel='';save()}
-      if(r.status===400||r.status===401||r.status===403)break;
-    }catch(e){if(aiCtl.cancelled)throw new Error('Annullato');status=0;msg=e.name==='AbortError'?'timeout: nessuna risposta in 15 secondi':'nessuna connessione'}
-    finally{clearTimeout(to)}
+      // le due richieste partono insieme: vince la prima che risponde
+      const res=await Promise.any(pair.map(m=>callModel(m,key,parts,ctl)));
+      ctl.abort();db.settings.geminiModel=res.model;save();
+      if(info)info.model=res.model,info.ms=res.ms;
+      return res.text;
+    }catch(agg){
+      if(ctl.signal.aborted&&ctl.cancelled)throw new Error('Annullato');
+      errs=errs.concat(agg.errors||[agg]);
+      if((agg.errors||[agg]).some(e=>e.status===401||e.status===403||(e.status===400&&/API key/i.test(e.msg))))break;
+    }
   }
-  throw new Error(status===400||status===403?'Chiave non valida o non abilitata. '+msg.slice(0,150):status===429?'Limite gratuito raggiunto: riprova tra qualche minuto. ':status===503?'I server di Google sono sovraccarichi in questo momento. ':'Errore '+(status||'rete')+'. '+msg.slice(0,150));
+  const e=errs.filter(x=>x.msg!=='annullato');
+  const key401=e.find(x=>x.status===403||x.status===401||(x.status===400&&/API key/i.test(x.msg)));
+  const det=e.map(x=>`${x.model}: ${x.status||'rete'}${x.msg?' ('+x.msg.slice(0,60)+')':''}`).join(' · ');
+  throw new Error(key401?'Chiave non valida o non abilitata. '+det:'Google non ha risposto in tempo. '+det);
 }
 async function identifyPhoto(file){
-  const {b64}=await resizeImage(file,1024,.75);
+  const {b64}=await resizeImage(file,896,.7);
   const prompt=`Sei un assistente che cataloga oggetti domestici. Nella foto possono esserci uno o più oggetti (es. una mensola di libri, una scatola di videogiochi). Elenca ogni oggetto distinguibile, leggendo titoli e testi su dorsi o copertine. Rispondi SOLO con un array JSON di oggetti con campi: "title", "cat" (una chiave tra: ${Object.keys(CATS).join(', ')}), "autore" (se noto, altrimenti ""), "piattaforma" (solo videogiochi, altrimenti ""). Non inventare: se un testo non è leggibile, descrivi l'oggetto in modo generico.`;
   const txt=await gemini([{text:prompt},{inline_data:{mime_type:'image/jpeg',data:b64}}]);
   let arr=JSON.parse(txt);if(!Array.isArray(arr))arr=[arr];
@@ -416,8 +441,9 @@ function labelSheet(id){
 /* ===== Impostazioni / backup ===== */
 function settings(){
   const t=db.settings.theme;
-  openSheet(`<h3>Impostazioni</h3><label>Tema</label><select id="th"><option value="auto" ${t=='auto'?'selected':''}>Automatico</option><option value="light" ${t=='light'?'selected':''}>Chiaro</option><option value="dark" ${t=='dark'?'selected':''}>Scuro</option></select><label>Chiave Gemini (riconoscimento da foto, gratuita)</label><input id="gk" type="password" value="${esc(db.settings.geminiKey)}" placeholder="incolla qui la chiave"><h2>Backup</h2><div class="btns"><button class="btn" id="ex">⬇ Esporta</button><button class="btn" id="im">⬆ Importa</button></div><div class="btns"><button class="btn pri" id="ok">Salva</button></div><div class="mut" style="text-align:center">${db.nodes.length} contenitori · ${db.items.length} oggetti</div>`);
+  openSheet(`<h3>Impostazioni</h3><label>Tema</label><select id="th"><option value="auto" ${t=='auto'?'selected':''}>Automatico</option><option value="light" ${t=='light'?'selected':''}>Chiaro</option><option value="dark" ${t=='dark'?'selected':''}>Scuro</option></select><label>Chiave Gemini (riconoscimento da foto, gratuita)</label><input id="gk" type="password" value="${esc(db.settings.geminiKey)}" placeholder="incolla qui la chiave"><div class="btns"><button class="btn" id="tg">⚡ Prova Gemini</button></div><div id="tgr" class="mut"></div><h2>Backup</h2><div class="btns"><button class="btn" id="ex">⬇ Esporta</button><button class="btn" id="im">⬆ Importa</button></div><div class="btns"><button class="btn pri" id="ok">Salva</button></div><div class="mut" style="text-align:center">${db.nodes.length} contenitori · ${db.items.length} oggetti</div>`);
   $('#ok').onclick=()=>{db.settings.theme=$('#th').value;db.settings.geminiKey=$('#gk').value.trim();save();applyTheme();closeSheet();toast('Salvato')};
+  $('#tg').onclick=async()=>{const k=$('#gk').value.trim();if(!k){$('#tgr').textContent='Incolla prima la chiave.';return}db.settings.geminiKey=k;const r=$('#tgr');r.textContent='Provo…';const inf={};const t=Date.now();try{await gemini([{text:'Rispondi solo con il JSON {"ok":true}'}],inf);r.textContent='✅ Funziona: '+inf.model+' in '+(inf.ms/1000).toFixed(1)+' s'}catch(e){r.textContent='❌ '+e.message+' ('+((Date.now()-t)/1000).toFixed(0)+' s)'}};
   $('#ex').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(db)],{type:'application/json'}));a.download='archivio-casa-'+new Date().toISOString().slice(0,10)+'.json';a.click()};
   $('#im').onclick=()=>{const i=document.createElement('input');i.type='file';i.accept='.json';i.onchange=async()=>{try{const d=JSON.parse(await i.files[0].text());if(!Array.isArray(d.nodes)||!Array.isArray(d.items))throw 0;db=Object.assign(db,d);db.settings=Object.assign({theme:'auto',geminiKey:''},d.settings);save();applyTheme();closeSheet();render();toast('Importato')}catch(e){toast('File non valido')}};i.click()};
 }
