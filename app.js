@@ -340,9 +340,23 @@ async function lookup(code){
 function pickImage(){return new Promise(res=>{const i=document.createElement('input');i.type='file';i.accept='image/*';i.setAttribute('capture','environment');i.onchange=()=>res(i.files[0]||null);i.oncancel=()=>res(null);i.click()})}
 function resizeImage(file,max,q){return new Promise((res,rej)=>{const img=new Image();const u=URL.createObjectURL(file);img.onload=()=>{const k=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(u);const d=c.toDataURL('image/jpeg',q);res({dataUrl:d,b64:d.split(',')[1]})};img.onerror=rej;img.src=u})}
 let aiCtl=null;
+async function pickModels(key){
+  // chiede a Google i modelli disponibili ora: i nomi cambiano spesso
+  let list=[];
+  try{
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${key}`);
+    if(r.ok){const j=await r.json();
+      list=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')&&/\/gemini-[\d.]+-flash(-lite)?$/.test(m.name)).map(m=>m.name.replace('models/',''));
+      const ver=n=>parseFloat(n.match(/gemini-([\d.]+)/)[1]);
+      list.sort((a,b)=>ver(b)-ver(a)||(a.includes('lite')?1:0)-(b.includes('lite')?1:0));
+    }
+  }catch(e){}
+  const fb=['gemini-flash-latest','gemini-flash-lite-latest'];
+  return [...new Set([db.settings.geminiModel,...list.slice(0,4),...fb].filter(Boolean))];
+}
 async function gemini(parts){
   const key=encodeURIComponent(db.settings.geminiKey);const t0=Date.now();
-  const models=[...new Set([db.settings.geminiModel,'gemini-2.5-flash-lite','gemini-2.5-flash','gemini-flash-latest','gemini-2.0-flash'].filter(Boolean))];
+  const models=await pickModels(key);
   const body=JSON.stringify({contents:[{parts}],generationConfig:{responseMimeType:'application/json',temperature:.2}});
   let status=0,msg='';
   for(const m of models){
@@ -352,6 +366,7 @@ async function gemini(parts){
       const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${key}`,{method:'POST',headers:{'Content-Type':'application/json'},body,signal:aiCtl.signal});
       if(r.ok){const j=await r.json();db.settings.geminiModel=m;save();return j.candidates[0].content.parts[0].text}
       status=r.status;try{msg=(await r.json()).error?.message||''}catch(e){}
+      if(r.status===404&&db.settings.geminiModel===m){db.settings.geminiModel='';save()}
       if(r.status===400||r.status===401||r.status===403)break;
     }catch(e){if(aiCtl.cancelled)throw new Error('Annullato');status=0;msg=e.name==='AbortError'?'timeout: nessuna risposta in 15 secondi':'nessuna connessione'}
     finally{clearTimeout(to)}
