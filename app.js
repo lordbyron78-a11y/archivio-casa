@@ -67,7 +67,8 @@ function nodeOptions(excl){const ex=excl?[excl,...descendants(excl)]:[];const ou
 /* ===== Suggerimenti proattivi ===== */
 function suggestions(){
   const S=[];const now=Date.now();
-  if(!db.nodes.length)return[{ico:'🏠',t:'Crea il primo luogo',d:'Ad esempio «Casa» o «Cantina», poi aggiungi scatole e librerie.',act:'newplace'}];
+  const unk0=db.items.filter(i=>!i.node||!node(i.node)).length;
+  if(!db.nodes.length){const r=[{ico:'🏠',t:'Crea il primo luogo',d:'Ad esempio «Casa» o «Cantina», poi aggiungi scatole e librerie.',act:'newplace'}];if(unk0)r.unshift({ico:'📥',t:`${unk0} oggetti da sistemare`,d:'Crea un contenitore e spostali dentro.',act:'inbox'});return r}
   if(!db.nodes.some(n=>n.type==='contenitore'))S.push({ico:'🧰',t:'Aggiungi il primo contenitore',d:'Una scatola, una libreria, un armadio: entra in un luogo e premi «+ Contenitore».',act:'go',id:db.nodes[0].id});
   for(const n of db.nodes.filter(n=>n.type==='contenitore')){
     const c=countAll(n.id);const where=pathStr(n.id);
@@ -90,8 +91,7 @@ function suggestions(){
     const sc=i.fields?.scadenza;if(!sc)continue;const d=new Date(sc);if(isNaN(d))continue;const diff=(d-now)/DAY;
     if(diff<30)S.push({ico:'⏰',t:`«${i.title}» ${diff<0?'è scaduto':'scade presto'} (${sc})`,d:pathStr(i.node),act:'go',id:i.node});
   }
-  const unk=db.items.filter(i=>!i.node).length;
-  if(unk)S.push({ico:'❓',t:`${unk} oggetti senza contenitore`,d:'Assegnali a una scatola per ritrovarli.',act:'search',q:''});
+  if(unk0)S.unshift({ico:'📥',t:`${unk0} oggetti da sistemare`,d:'Non sono ancora in nessun contenitore: toccami per spostarli.',act:'inbox'});
   return S.slice(0,8);
 }
 function runSuggestion(s){
@@ -99,6 +99,7 @@ function runSuggestion(s){
   if(s.act==='go')return location.hash='n='+s.id;
   if(s.act==='move')return moveNode(s.id);
   if(s.act==='label')return labelSheet(s.id);
+  if(s.act==='inbox'){state.q='';render();return setTimeout(()=>document.getElementById('inbox')?.scrollIntoView({behavior:'smooth'}),60)}
   if(s.act==='search'){state.q=s.q;return render()}
 }
 
@@ -120,10 +121,13 @@ function homeView(){
   const S=suggestions();
   h+=`<div class="btns"><button class="btn pri" data-a="scan">📷 Scansiona</button><button class="btn" data-a="photo">🤖 Foto → oggetti</button></div>`;
   if(S.length){h+='<h2>Cosa fare ora</h2>'+S.map((s,i)=>`<div class="card sugg row" data-s="${i}"><div class="ico">${s.ico}</div><div class="tx"><b>${esc(s.t)}</b><small>${esc(s.d)}</small></div></div>`).join('')}
+  const loose=looseItems();
+  if(loose.length)h+=`<h2 id="inbox">📥 Da sistemare (${loose.length})</h2><div class="mut" style="margin:0 4px 8px">Oggetti non ancora in un contenitore. Spunta quelli da spostare.</div>`+loose.map(i=>`<div class="card row"><input type="checkbox" data-loose="${i.id}" style="width:24px;min-height:24px;flex:none"><div class="tx" data-item="${i.id}"><b>${esc(i.title)}${i.qty>1?' ×'+i.qty:''}</b><small>${esc((CATS[i.cat]||CATS.altro).n)}</small></div></div>`).join('')+`<div class="btns"><button class="btn pri" data-a="moveloose">↪ Sposta selezionati</button><button class="btn" data-a="selall">Seleziona tutti</button></div>`;
   const top=kids(null);
   h+='<h2>Luoghi e contenitori</h2>';
   h+=top.length?top.map(nodeRow).join(''):'<div class="empty">Ancora nulla. Parti dal primo luogo.</div>';
   h+=`<div class="btns"><button class="btn" data-a="newplace">+ Luogo</button><button class="btn" data-a="newcont">+ Contenitore</button></div>`;
+  if(db.items.length)h+=`<div class="btns"><button class="btn" data-a="inventory">🖨 Elenco completo / stampa / Excel</button></div>`;
   h+=`<div class="mut" style="text-align:center;margin-top:18px">${db.nodes.length} luoghi/contenitori · ${db.items.length} oggetti</div>`;
   home.S=S;return h;
 }
@@ -176,6 +180,9 @@ function action(a,cur){
     newplace:()=>addNode(id,'luogo'),
     newcont:()=>addNode(id,'contenitore'),
     label:()=>labelSheet(id),
+    inventory:()=>labelSheet(null),
+    selall:()=>document.querySelectorAll('[data-loose]').forEach(c=>c.checked=true),
+    moveloose:()=>moveLoose(),
     checked:()=>{cur.checked=Date.now();save();toast('Contenuto segnato come controllato');render()},
     nphoto:()=>nodePhoto(cur),
     move:()=>moveNode(id),
@@ -235,6 +242,33 @@ async function editItem(i){
   openSheet('');draw(cat);
 }
 
+
+/* ===== Destinazione oggetti (scan / foto / spostamento) ===== */
+function destOptions(){return[['','📥 Da sistemare (decido dopo)'],...nodeOptions().slice(1)]}
+function destFields(sel){
+  const v=(sel!==undefined&&sel!==null?sel:db.settings.lastDest)||'';
+  return`<label>Dove li metto?</label><select id="dst">${destOptions().map(o=>`<option value="${esc(o[0])}" ${o[0]==v&&node(o[0])||o[0]===''&&!node(v)?'selected':''}>${esc(o[1])}</option>`).join('')}</select><label>…oppure crea un nuovo contenitore (scrivi il nome; sarà dentro il posto scelto sopra)</label><input id="dn" placeholder="es. Scatola 2 – Libri">`;
+}
+function resolveDest(){
+  const sel=$('#dst'),nm=$('#dn');if(!sel)return null;
+  const name=nm?nm.value.trim():'';
+  if(name){
+    const parent=node(sel.value)?sel.value:null;
+    const n={id:uid(),name,type:'contenitore',parent,created:Date.now(),checked:null,printed:false,note:''};
+    db.nodes.push(n);save();
+    sel.innerHTML=destOptions().map(o=>`<option value="${esc(o[0])}">${esc(o[1])}</option>`).join('');
+    sel.value=n.id;nm.value='';toast('Creato «'+name+'»');
+  }
+  const d=sel.value||null;db.settings.lastDest=d||'';save();return d;
+}
+function moveLoose(){
+  const ids=[...document.querySelectorAll('[data-loose]:checked')].map(c=>c.dataset.loose);
+  if(!ids.length){toast('Spunta almeno un oggetto');return}
+  openSheet(`<h3>Sposta ${ids.length} oggett${ids.length>1?'i':'o'}</h3>${destFields('')}<div class="btns"><button class="btn" id="x">Annulla</button><button class="btn pri" id="ok">Sposta</button></div>`);
+  $('#x').onclick=closeSheet;
+  $('#ok').onclick=()=>{const d=resolveDest();if(!d){toast('Scegli un contenitore o scrivine il nome');return}
+    db.items.forEach(i=>{if(ids.includes(i.id))i.node=d});save();closeSheet();render();toast('Spostati in: '+pathStr(d))};
+}
 /* ===== Lettura codici ===== */
 let stream=null;
 function stopCam(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}}
@@ -261,10 +295,10 @@ function decodeImageFile(file){return new Promise(res=>{const img=new Image();co
 function scanner(nodeId){
   let on=true,busy=false,last='',lastAt=0,added=0,det=null;
   if('BarcodeDetector' in window){try{det=new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e','qr_code','code_128']})}catch(e){}}
-  openSheet(`<h3>Scansiona</h3><div class="mut">${nodeId?`Aggiungo a: <b>${esc(pathStr(nodeId))}</b>`:'Scansiona il QR di una scatola per entrarci.'}</div>
-  <video id="vid" playsinline muted></video>
+  openSheet(`<h3>Scansiona</h3><video id="vid" playsinline muted></video>
   <div id="sres" class="mut" style="margin:8px 0">Avvicina il codice a barre (15–20 cm), fermo e ben illuminato.</div>
   <div id="sform"></div>
+  ${destFields(nodeId)}
   <label>Il codice non si legge? Scrivi il numero sotto le barre</label>
   <div style="display:flex;gap:8px"><input id="man" inputmode="numeric" placeholder="es. 9788804668237"><button class="btn" id="mgo">Cerca</button></div>
   <div class="btns"><button class="btn" id="pho">📸 Foto del codice</button><button class="btn pri" id="end">Fine (0 aggiunti)</button></div>`,()=>{on=false;stopCam();if(added)render()});
@@ -289,10 +323,11 @@ function scanner(nodeId){
   }).catch(()=>{res.textContent='Fotocamera non disponibile (permessi?). Puoi usare «Foto del codice» o scrivere il numero.'});
 
   function addFound(info,val,dup){
-    db.items.push({id:uid(),node:nodeId,barcode:val,added:Date.now(),verified:Date.now(),qty:1,...info,fields:{...(info.fields||{})}});
+    const d=resolveDest();
+    db.items.push({id:uid(),node:d,barcode:val,added:Date.now(),verified:Date.now(),qty:1,...info,fields:{...(info.fields||{})}});
     save();added++;navigator.vibrate?.(80);
     $('#end').textContent=`Fine (${added} aggiunti)`;
-    res.innerHTML=`✅ <b>${esc(info.title)}</b>${dup?' <span class="pill">già presente</span>':''}`;
+    res.innerHTML=`✅ <b>${esc(info.title)}</b> → ${esc(d?pathStr(d):'Da sistemare')}${dup?' <span class="pill">già presente</span>':''}`;
   }
   async function onCode(val){
     busy=true;
@@ -340,7 +375,7 @@ async function lookup(code){
 function pickImage(){return new Promise(res=>{const i=document.createElement('input');i.type='file';i.accept='image/*';i.setAttribute('capture','environment');i.onchange=()=>res(i.files[0]||null);i.oncancel=()=>res(null);i.click()})}
 function resizeImage(file,max,q){return new Promise((res,rej)=>{const img=new Image();const u=URL.createObjectURL(file);img.onload=()=>{const k=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(u);const d=c.toDataURL('image/jpeg',q);res({dataUrl:d,b64:d.split(',')[1]})};img.onerror=rej;img.src=u})}
 let aiCtl=null;
-const APP_VERSION='v7';
+const APP_VERSION='v9';
 let AI_TO=18000;
 async function pickModels(key){
   let list=[];
@@ -419,24 +454,70 @@ async function photoFlow(nodeId){
     if(!$('#sheet').innerHTML)return;
     if(!arr.length)throw new Error('Non ho riconosciuto oggetti. Riprova con più luce o più vicino.');
     $('#sheet')._close=null;
-    openSheet(`<h3>Ho trovato ${arr.length} oggetti</h3><div class="mut">Togli la spunta a quelli sbagliati.</div>${arr.map((x,k)=>`<label class="chk"><input type="checkbox" data-k="${k}" checked><span>${CATS[x.cat].i} <b>${esc(x.title)}</b>${x.autore?' – '+esc(x.autore):''}</span></label>`).join('')}<div class="btns"><button class="btn" id="x">Annulla</button><button class="btn pri" id="ok">Aggiungi${nodeId?'':' (senza contenitore)'}</button></div>`);
+    openSheet(`<h3>Ho trovato ${arr.length} oggetti</h3><div class="mut">Togli la spunta a quelli sbagliati.</div>${arr.map((x,k)=>`<label class="chk"><input type="checkbox" data-k="${k}" checked><span>${CATS[x.cat].i} <b>${esc(x.title)}</b>${x.autore?' – '+esc(x.autore):''}</span></label>`).join('')}${destFields(nodeId)}<div class="btns"><button class="btn" id="x">Annulla</button><button class="btn pri" id="ok">Aggiungi</button></div>`);
     $('#x').onclick=closeSheet;
-    $('#ok').onclick=()=>{let n=0;document.querySelectorAll('#sheet [data-k]:checked').forEach(c=>{const x=arr[+c.dataset.k];const fields={};if(x.autore)fields.autore=x.autore;if(x.piattaforma)fields.piattaforma=x.piattaforma;db.items.push({id:uid(),node:nodeId,title:x.title,cat:x.cat,qty:1,fields,added:Date.now(),verified:Date.now()});n++});save();closeSheet();render();toast(n+' oggetti aggiunti')};
+    $('#ok').onclick=()=>{const dest=resolveDest();let n=0;document.querySelectorAll('#sheet [data-k]:checked').forEach(c=>{const x=arr[+c.dataset.k];const fields={};if(x.autore)fields.autore=x.autore;if(x.piattaforma)fields.piattaforma=x.piattaforma;db.items.push({id:uid(),node:dest,title:x.title,cat:x.cat,qty:1,fields,added:Date.now(),verified:Date.now()});n++});save();closeSheet();render();toast(n+' oggetti aggiunti'+(dest?' in '+pathStr(dest):' in «Da sistemare»'))};
   }catch(e){if(e.message==='Annullato')return;$('#sheet')._close=null;openSheet(`<h3>Non è andata</h3><p>${esc(e.message||e)}</p><div class="btns"><button class="btn pri" id="x">Chiudi</button></div>`);$('#x').onclick=closeSheet}
 }
 
-/* ===== Etichette ===== */
+/* ===== Etichette ed elenchi ===== */
 function qrSvg(text){const q=qrcode(0,'M');q.addData(text);q.make();return q.createSvgTag({scalable:true,margin:0})}
 function nodeUrl(id){return location.origin+location.pathname+'#n='+id}
+function treeData(id){return{node:node(id),items:itemsOf(id),kids:kids(id).map(k=>treeData(k.id))}}
+function roots(id){return id?[treeData(id)]:kids(null).map(k=>treeData(k.id))}
+function looseItems(){return db.items.filter(i=>!i.node||!node(i.node))}
+function plain(i){return i.title+(i.qty>1?' ×'+i.qty:'')+(i.fields?.autore?' — '+i.fields.autore:'')}
+function treeCount(t){return countAll(t.node.id)}
+function listHtml(t,d){
+  let h=`<div class="blk" style="margin-left:${d*16}px"><div class="bh">${NODE_TYPES[t.node.type].i} ${esc(t.node.name)} <span>(${treeCount(t)} oggetti)</span></div>`;
+  if(t.items.length)h+='<ul>'+t.items.map(i=>`<li>☐ ${esc(plain(i))}</li>`).join('')+'</ul>';
+  h+='</div>';for(const k of t.kids)h+=listHtml(k,d+1);return h;
+}
+function textTree(t,d){let s='  '.repeat(d)+t.node.name+' ('+treeCount(t)+')\n';for(const i of t.items)s+='  '.repeat(d+1)+'- '+plain(i)+'\n';for(const k of t.kids)s+=textTree(k,d+1);return s}
+function fullText(id){
+  let s=(id?'Contenuto di '+pathStr(id):'Inventario completo')+' — '+new Date().toLocaleDateString('it-IT')+'\n\n';
+  s+=roots(id).map(t=>textTree(t,0)).join('\n');
+  if(!id&&looseItems().length)s+='\nDa sistemare\n'+looseItems().map(i=>'  - '+plain(i)).join('\n')+'\n';
+  return s;
+}
+function csvFor(id){
+  const ids=id?[id,...descendants(id)]:null;
+  const its=id?db.items.filter(i=>ids.includes(i.node)):db.items;
+  const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+  const rows=[['Posizione','Categoria','Titolo','Quantità','Autore','ISBN/Codice','Scadenza'].map(q).join(';')];
+  for(const i of its)rows.push([pathStr(i.node)||'Da sistemare',CATS[i.cat]?.n||'',i.title,i.qty||1,i.fields?.autore||'',i.fields?.isbn||i.barcode||'',i.fields?.scadenza||''].map(q).join(';'));
+  return '﻿'+rows.join('\r\n');
+}
+function printHtml(html){$('#printArea').innerHTML=html;setTimeout(()=>window.print(),150)}
 function labelSheet(id){
-  const n=node(id);
-  openSheet(`<h3>Etichetta «${esc(n.name)}»</h3><p class="mut">Scegli il tipo di etichetta.</p><div class="btns"><button class="btn pri" id="a">QR piccolo</button><button class="btn pri" id="b">QR + elenco contenuto</button></div><div id="pv"></div><div class="mut">Si apre la stampa di Android: puoi stampare o salvare in PDF.</div>`);
-  const go=full=>{
-    const its=itemsOf(id);
-    $('#printArea').innerHTML=`<div class="lab ${full?'':'small'}">${qrSvg(nodeUrl(id))}<div><h4>${esc(n.name)}</h4><div style="font-size:9pt">${esc(pathStr(n.parent)||'')}</div>${full?`<ol>${its.map(i=>`<li>${esc(i.title)}</li>`).join('')}</ol>`:''}</div></div>`;
-    n.printed=true;save();setTimeout(()=>window.print(),100);
+  const n=id?node(id):null;const title=n?n.name:'Tutto l\'archivio';
+  const total=n?countAll(id):db.items.length;
+  openSheet(`<h3>${n?'Etichetta ed elenco':'Elenco completo'} · ${esc(title)}</h3><div class="mut">${total} oggetti${n&&kids(id).length?' · '+kids(id).length+' sotto-elementi inclusi negli elenchi':''}. La stampa si apre dal telefono: stampante o «Salva come PDF».</div>
+  <div class="btns" style="flex-direction:column">
+  ${n?`<button class="btn pri" id="l1">🏷️ Etichetta QR piccola (solo nome)</button><button class="btn pri" id="l2">🏷️ Etichetta QR + contenuto</button>`:''}
+  <button class="btn pri" id="l3">📄 Elenco completo da stampare (A4)</button>
+  <button class="btn" id="l4">📋 Copia l'elenco come testo</button>
+  <button class="btn" id="l5">⬇ Scarica tabella (.csv per Excel)</button></div>`);
+  const date=new Date().toLocaleDateString('it-IT');
+  if(n){
+    $('#l1').onclick=()=>{n.printed=true;save();printHtml(`<div class="lab small">${qrSvg(nodeUrl(id))}<div><h4>${esc(n.name)}</h4><div class="sub">${esc(pathStr(n.parent)||'')}</div></div></div>`)};
+    $('#l2').onclick=()=>{
+      const lines=[];
+      const walk=(nid,d)=>{
+        for(const i of itemsOf(nid))lines.push(`<li style="padding-left:${d*10}px">${esc(plain(i))}</li>`);
+        for(const k of kids(nid)){lines.push(`<li style="padding-left:${d*10}px"><b>${NODE_TYPES[k.type].i} ${esc(k.name)}</b> (${countAll(k.id)})</li>`);walk(k.id,d+1)}
+      };walk(id,0);
+      const MAX=48;const shown=lines.slice(0,MAX);
+      n.printed=true;save();
+      printHtml(`<div class="lab">${qrSvg(nodeUrl(id))}<div style="flex:1"><h4>${esc(n.name)}</h4><div class="sub">${esc(pathStr(n.parent)||'')} · ${countAll(id)} oggetti · ${date}</div><ol>${shown.join('')||'<li>(vuoto)</li>'}</ol>${lines.length>MAX?`<div class="sub">…e altri ${lines.length-MAX} (vedi elenco completo)</div>`:''}</div></div>`);
+    };
+  }
+  $('#l3').onclick=()=>{
+    const body=roots(id).map(t=>listHtml(t,0)).join('')+((!id&&looseItems().length)?`<div class="blk"><div class="bh">📥 Da sistemare <span>(${looseItems().length})</span></div><ul>${looseItems().map(i=>`<li>☐ ${esc(plain(i))}</li>`).join('')}</ul></div>`:'');
+    printHtml(`<div class="doc"><div class="dh">${n?qrSvg(nodeUrl(id)):''}<div><h1>${n?esc(pathStr(id)):'Inventario completo'}</h1><div class="sub">${total} oggetti · stampato il ${date}</div></div></div>${body||'<p>Nessun oggetto.</p>'}</div>`);
   };
-  $('#a').onclick=()=>go(false);$('#b').onclick=()=>go(true);
+  $('#l4').onclick=()=>{const t=fullText(id);(navigator.clipboard?.writeText(t)||Promise.reject()).then(()=>toast('Elenco copiato: incollalo dove vuoi')).catch(()=>toast('Copia non riuscita: usa il file .csv'))};
+  $('#l5').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csvFor(id)],{type:'text/csv;charset=utf-8'}));a.download=(n?n.name.replace(/[^\w-]+/g,'_'):'inventario')+'.csv';a.click();toast('File scaricato')};
 }
 
 /* ===== Impostazioni / backup ===== */

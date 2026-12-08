@@ -1,4 +1,4 @@
-const V = 'archivio-v7';
+const V = 'archivio-v9';
 const FILES = ['./', 'index.html', 'app.js', 'style.css', 'qrcode.js', 'zxing.js', 'manifest.webmanifest', 'icon.svg', 'icon-maskable.svg'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
